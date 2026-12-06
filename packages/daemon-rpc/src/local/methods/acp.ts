@@ -51,6 +51,7 @@ import { registerSessionIntegrity } from './session-integrity.js'
 import { throwWorkspaceRpcError } from './workspaces.js'
 
 export type LocalContext = {
+  sessionPromptTitles?: boolean
   profileFeatures?: readonly string[]
   host: Host
   registry: Registry<SessionEntry>
@@ -459,7 +460,10 @@ export function throwSessionOpenRpcError(error: unknown, sessionId = ''): never 
         reason: 'selected bundle is not installed, enabled and trusted',
       })
     if (reason === 'preset-not-allowed')
-      throw rpcError('PRESET_SWITCH_REJECTED', { reason: 'not in presets.allowed' })
+      throw rpcError('PRESET_SWITCH_REJECTED', {
+        code: 'E_PRESET_UNSUPPORTED',
+        reason: 'preset-not-allowed',
+      })
   }
   if (e?.code === 'E_LOOP_MISSING')
     throw rpcError('SEMANTIC_REJECTED', {
@@ -602,6 +606,8 @@ export function registerAcp(
             turnMaxSteps: true,
             turnTimeLimit: true,
             sessionOpen: true,
+            sessionLoadPreparation: true,
+            ...(cx.sessionPromptTitles ? { sessionPromptTitles: true } : {}),
             ...(cx.workspaces.admitsExtraRoots ? { forkAdditionalDirectories: true } : {}),
           },
         },

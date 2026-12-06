@@ -1,4 +1,9 @@
-import type { PackageBlocker, PackageInstalledDescriptor, PackagePreview } from '@agnes/protocol'
+import {
+  type PackageBlocker,
+  type PackageInstalledDescriptor,
+  type PackagePreview,
+  publicErrorHelp,
+} from '@agnes/protocol'
 import {
   Banner,
   Button,
@@ -313,7 +318,8 @@ export function useBusinessAgentStart(options: {
     )
     const complete = (result: { sessionId: string; draft?: StartTarget['launch']['prompt'] }) => {
       setPhase({ kind: 'idle' })
-      hide(agent)
+      // Finish closes the review entry synchronously; `back` fires a late popstate behind the opened session.
+      if (navRef.current.stack.at(-1) === agentPageId(agent)) navRef.current.finish()
       ;(latest.current.openSession ?? openStartedSession)({
         sessionId: result.sessionId,
         prompt: result.draft?.text[locale] ?? result.draft?.text.en,
@@ -322,8 +328,17 @@ export function useBusinessAgentStart(options: {
     const receipt = async () => {
       const result = await api.readAgent(attempt.operationId)
       if (result.state === 'completed' && result.sessionId)
-        complete({ ...result, sessionId: result.sessionId })
-      else throw new Error(result.code ?? (result.state === 'running' ? 'START_PENDING' : 'OUTCOME_UNKNOWN'))
+        return complete({ ...result, sessionId: result.sessionId })
+      // A missing MCP connection is worded by its public copy, naming what to set up.
+      const help =
+        result.code === 'MCP_UNAVAILABLE'
+          ? publicErrorHelp({ data: { code: result.code, subjects: result.subjects } }, locale)
+          : undefined
+      throw new Error(
+        help
+          ? `${help.reason} ${help.action}`
+          : (result.code ?? (result.state === 'running' ? 'START_PENDING' : 'OUTCOME_UNKNOWN')),
+      )
     }
     const stopped = (error: unknown) => {
       setPhase({
@@ -411,7 +426,7 @@ export function useBusinessAgentStart(options: {
       disabled={phase.kind === 'failed' && !!phase.checking}
       onClick={() => {
         const agent = phase.agent
-        hide(agent)
+        if (navRef.current.stack.at(-1) === agentPageId(agent)) navRef.current.finish()
         plugins(agent)
       }}
     >

@@ -15,6 +15,7 @@ import type { WorkbenchContext } from '@agnes/web-conversation/workbench'
 import { shortcutLabel, shortenHome, trackPageRequest } from '@agnes/web-ui'
 import type { AppSessionContext } from '../app.js'
 import { loopIdentity, updateLoopPicker } from '../loop-picker.js'
+import { frontendBackendIdentity, selectedRemoteOrigin } from '../remote-frontend.js'
 import { defaultPermissionLevel, defaultRecipe, permissionModeOf } from '../session-permission.js'
 import { webView } from '../view.js'
 import { renderWorkbench, unmountWorkbenchSoon } from '../workbench/dock.js'
@@ -29,15 +30,18 @@ export function composerSlashCommands({
   plan,
   sessionId,
   sessions,
+  skills,
 }: {
   plan: boolean
   sessionId: string | undefined
   sessions: readonly Pick<SessionMeta, 'sessionId' | 'parent'>[]
+  skills?: boolean
 }): NonNullable<ComposerView['input']['commands']> {
   const commands: NonNullable<ComposerView['input']['commands']>[number][] = []
   if (plan) commands.push('plan')
   if (sessionId && composerCommands.get('goal')) commands.push('goal')
   if (sessions.some((row) => row.sessionId === sessionId && row.parent === undefined)) commands.push('refine')
+  if (skills) commands.push('skill invoke')
   return commands
 }
 
@@ -133,9 +137,16 @@ export function createComposerController(
     | 'updateSidebar'
     | 'workspaceRows'
   >,
+  runtimePlatform?: () => string | undefined,
 ) {
   function renderControls(): void {
+    const remoteOrigin = selectedRemoteOrigin()
     const workbench: WorkbenchContext = {
+      terminalBackend: {
+        platform: runtimePlatform?.() ?? context.runtimeCatalog?.security?.platform.os,
+        remoteOrigin,
+        backend: frontendBackendIdentity(),
+      },
       session: context.draftingNew || context.sessionPending ? undefined : context.current,
       timeline: context.draftingNew || context.sessionPending ? undefined : context.projection,
       disabled:
@@ -248,6 +259,7 @@ export function createComposerController(
             plan: sessionId ? !!context.selectedWorkspace?.path : canStartDraft,
             sessionId,
             sessions: context.sessionRows,
+            skills: Boolean(sessionId || canStartDraft),
           })
     const permissionUnknown =
       context.current !== undefined &&

@@ -143,6 +143,54 @@ export async function installPreview(
   return operation
 }
 
+/** Observe startup before taking an activation baseline; never replay a package operation. */
+async function settledPackage(
+  client: NodeClient,
+  profile: string,
+  previous: PackageInstalledDescriptor,
+): Promise<PackageInstalledDescriptor> {
+  // The daemon accepts a null active baseline while a client-only roster is still settling.
+  const clientOnly =
+    previous.contributions.length > 0 &&
+    previous.contributions.every(
+      (row) =>
+        row.kind === 'extension' &&
+        row.client !== undefined &&
+        Object.keys(row.capabilities ?? {}).every((capability) => capability === 'ui'),
+    )
+  if (!previous.trusted || previous.desired !== 'enabled' || previous.actual !== 'starting') return previous
+  if (clientOnly) return previous
+  const deadline = Date.now() + MAX_OPERATION_POLLS * POLL_INTERVAL_MS
+  for (let poll = 0; poll < MAX_OPERATION_POLLS && Date.now() < deadline; poll++) {
+    if (client.isClosed) throw new Error('Package connection closed before activation.')
+    const observed = await client.request(
+      '_agnes/v1/packages.list',
+      { profile },
+      {
+        timeoutMs: Math.max(1, deadline - Date.now()),
+      },
+    )
+    if (client.isClosed) throw new Error('Package connection closed before activation.')
+    if (Date.now() >= deadline) break
+    const current = observed.packages.find((row) => row.id === previous.id)
+    if (
+      !current ||
+      current.integrity !== previous.integrity ||
+      current.trusted !== previous.trusted ||
+      current.desired !== previous.desired ||
+      current.source.type !== previous.source.type ||
+      current.source.ref !== previous.source.ref ||
+      current.provenance?.resolvedLocation !== previous.provenance?.resolvedLocation
+    )
+      throw new Error('E_PACKAGE_PREVIEW_STALE: the installed package changed during startup.')
+    if (current.actual === 'restart-required')
+      throw new Error('E_GENERATION_RESTART_REQUIRED: this plugin requires a restart')
+    if (current.actual !== 'starting') return current
+    await pause()
+  }
+  throw new Error('Package runtime is still starting; check agh plugins status before trying again.')
+}
+
 /**
  * Brings the reviewed `preview` live over the installed `previous`: update changed bytes or source,
  * atomically activating trusted packages, then perform any missing trust/enable steps. `reenable` retries enable
@@ -157,6 +205,7 @@ export async function activateReviewedPackage(
 ): Promise<PackageOperation | undefined> {
   if (!preview.capabilityHash)
     throw new Error('Preview has no capability hash; update the daemon and inspect again.')
+  previous = await settledPackage(client, profile, previous)
   const base = { profile, clientId: await client.clientId(), id: preview.id }
   let last: PackageOperation | undefined
   if (
@@ -177,7 +226,7 @@ export async function activateReviewedPackage(
               activation: {
                 expectedInstalledIntegrity: previous.integrity,
                 expectedActiveIntegrity:
-                  previous.actual === 'running' ? (previous.actualIntegrity ?? previous.integrity) : null,
+                  previous.actualIntegrity ?? (previous.actual === 'running' ? previous.integrity : null),
                 trust: { integrity: preview.integrity, capabilityHash: preview.capabilityHash },
               },
             }
@@ -227,6 +276,26 @@ function diffLine(diff: PackagePreview['capabilityDiff']): string {
   return parts.join('; ') || 'capabilities unchanged'
 }
 
+/** What the package's bundles need from Plugins → Connections (MCP); it never blocks installing. */
+function requiredMcpLines(preview: PackagePreview): string[] {
+  const required = (preview.presentation?.requiredMcp ?? []).map((row) => row.id)
+  if (!required.length) return []
+  const state = new Map(preview.mcpRequirements?.map((row) => [row.id, row.configured]))
+  const rows = required.map((id) =>
+    state.has(id)
+      ? `${id} (${state.get(id) ? 'configured' : 'not configured, not enabled or not trusted'})`
+      : id,
+  )
+  return [
+    `required MCP connections ${rows.join(', ')}`,
+    ...(required.some((id) => state.get(id) === false)
+      ? [
+          'install is not blocked: configure, trust and enable them under Plugins → Connections (MCP) before launching its agents',
+        ]
+      : []),
+  ]
+}
+
 export function formatPreview(
   preview: PackagePreview,
   options: { activate?: boolean; installedVersion?: string; repair?: boolean } = {},
@@ -254,6 +323,7 @@ export function formatPreview(
     `capabilityHash ${preview.capabilityHash}`,
     `declared capabilities ${preview.declaredCapabilities === undefined ? 'not declared' : JSON.stringify(preview.declaredCapabilities)}`,
     `blockers ${preview.blockers.map((b) => b.references.join(', ')).join('; ') || 'none'}`,
+    ...requiredMcpLines(preview),
     `contributions ${contributions}`,
     `warnings ${warnings}`,
     ...(options.installedVersion === undefined

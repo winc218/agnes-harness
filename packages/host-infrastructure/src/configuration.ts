@@ -1,7 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { chmod, lstat, mkdir, open, readFile, unlink } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   API_KEY_PROVIDER_REGISTRY,
   ApiKeyProviderError,
@@ -14,6 +12,8 @@ import {
   getSubscriptionProvider,
   isChatModelId,
   knownModel,
+  MEDIA_IMAGE_WIRE_API,
+  readModelCatalogueFacts,
   SUBSCRIPTION_PROVIDER_REGISTRY,
   type SubscriptionProviderEntry,
   subscriptionAuth,
@@ -55,17 +55,12 @@ import {
   readChildEngineSettings,
   type SessionDefaults,
   type SessionDefaultsSnapshot,
+  type SkinStoredSnapshot,
   validateAgainst,
 } from '@agnes/protocol'
-import { renameWriteThrough, windowsEnsurePrivateDirectorySync } from '@agnes/system-node'
 import { deploymentFetch, ensureDeploymentProxy } from '@agnes/system-node/deployment-network'
 import { subscriptionCredentials } from './adapters/codex-credentials.js'
-import {
-  createCredentialStore,
-  isSubscriptionCredential,
-  type StoredCredential,
-} from './adapters/credential-store.js'
-import { createWin32Platform } from './adapters/platform.js'
+import { createCredentialStore, isSubscriptionCredential } from './adapters/credential-store.js'
 import { type CodexLoginDependencies, createCodexLogin } from './codex-login.js'
 import { automaticFastModel } from './configuration-auto-slots.js'
 import * as compatible from './configuration-compatible.js'
@@ -88,7 +83,6 @@ import { ConfigurationError, type ConfigurationErrorCode } from './configuration
 import {
   applyInputOverrides,
   applyModelConfiguration,
-  catalogueFacts,
   configModel,
   configModels,
   factsInputs,
@@ -97,15 +91,27 @@ import {
   supportsModelSettings,
 } from './configuration-models.js'
 import {
+  ACCOUNT_CREDENTIAL_REF,
   GENERIC_CREDENTIAL_REF,
   isPayloadOnlyEntry,
   parsePayloadOnlyCredentialRef,
   payloadOnlyAccountRow,
   payloadOnlyApiCapabilities,
   payloadOnlyRoute,
+  pruneRemovedAccountSlots,
+  resolveLinkedCredentialRef,
   testPayloadOnlyAccount,
 } from './configuration-payload-only.js'
 import { presentationSnapshot, updatePresentation } from './configuration-presentation.js'
+import {
+  atomicWrite,
+  CONFIGURATION_FILE,
+  createSkinConfiguration,
+  ensureDirectory,
+  MAX_CONFIG_BYTES,
+  readJsonFile,
+  windowsDirectories,
+} from './configuration-storage.js'
 import { payloadOnlyRoutes } from './payload-only-routes.js'
 import { permissionLevelDefaults } from './session-defaults-permission.js'
 
@@ -117,8 +123,17 @@ export { ConfigurationError, type ConfigurationErrorCode }
 export interface ConfigurationService {
   application?(): Promise<ApplicationConfigSnapshot>
   saveApplication?(input: ApplicationConfigSnapshot): Promise<ApplicationConfigSnapshot>
+  skin?(): Promise<SkinStoredSnapshot>
+  saveSkin?(
+    input: SkinStoredSnapshot,
+    isCurrent?: () => boolean | Promise<boolean>,
+  ): Promise<SkinStoredSnapshot>
   modelSlots?(): Promise<ModelSlotsSnapshot>
   saveModelSlots?(input: ModelSlotsSnapshot): Promise<ModelSlotsSnapshot>
+  /** Backend-only credential lookup for a configured route; never exposed over RPC. */
+  resolveRouteCredential?(
+    route: string,
+  ): Promise<Readonly<{ baseUrl: string; apiKey: string; providerId: string }> | undefined>
   oauth?(input: ConfigOAuthInput, owner: object, signal: AbortSignal): Promise<ConfigOAuthResult>
   /** Local uploader only. Values are used to mask credentials in a transient trace copy. */
   telemetrySecrets?(): Promise<readonly string[]>
@@ -213,9 +228,7 @@ type StaticCatalogue = {
   records: ModelRecord[]
 }
 
-const FILE = 'configuration.json'
 const LOCK_FILE = 'configuration-lock.sqlite'
-const MAX_CONFIG_BYTES = 1024 * 1024
 const MAX_MODELS = 4096
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const MODEL = /^[^\p{Cc}\p{Z}\s]{1,256}$/u
@@ -319,8 +332,13 @@ function parseTestInput(value: unknown): {
   if (entry.id === CODEX_ID && input.apiKey !== undefined)
     throw new ConfigurationError('CONFIG_INVALID_INPUT')
   // Each credential spelling belongs to one side: a raw key for chat, a reference for payload-only.
-  if (isPayloadOnlyEntry(entry) ? input.apiKey !== undefined : input.credentialRef !== undefined)
+  // Dedicated media accounts may test with either a raw key (before saving) or a stored/reused reference.
+  if (entry.api === MEDIA_IMAGE_WIRE_API) {
+    if (input.apiKey !== undefined && input.credentialRef !== undefined)
+      throw new ConfigurationError('CONFIG_INVALID_INPUT')
+  } else if (isPayloadOnlyEntry(entry) ? input.apiKey !== undefined : input.credentialRef !== undefined) {
     throw new ConfigurationError('CONFIG_INVALID_INPUT')
+  }
   const apiKey = input.apiKey === undefined ? undefined : parseApiKey(input.apiKey)
   return {
     entry,
@@ -328,7 +346,7 @@ function parseTestInput(value: unknown): {
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(input.credentialRef === undefined
       ? {}
-      : { credentialRef: parsePayloadOnlyCredentialRef(input.credentialRef) }),
+      : { credentialRef: parsePayloadOnlyCredentialRef(input.credentialRef, entry.api) }),
     ...(input.model === undefined ? {} : { model: parseModel(input.model) }),
   }
 }
@@ -531,7 +549,10 @@ function decodeState(value: unknown, profile: string): StoredConfiguration | und
       return undefined
     const ref = row.credentialRef
     if (typeof ref !== 'string') return undefined
-    const genericRef = isPayloadOnlyEntry(entry) && GENERIC_CREDENTIAL_REF.test(ref)
+    const genericRef =
+      isPayloadOnlyEntry(entry) &&
+      (GENERIC_CREDENTIAL_REF.test(ref) ||
+        (entry.api === MEDIA_IMAGE_WIRE_API && ACCOUNT_CREDENTIAL_REF.test(ref)))
     const prefix = accountRef(entry, profile, row.accountId, 1).replace(/1$/, '')
     const suffix = ref.startsWith(prefix) ? ref.slice(prefix.length) : ''
     const grantSuffix =
@@ -615,63 +636,24 @@ function cloneRecord(record: ModelRecord, baseUrl: string, route: string): Model
   return { ...structuredClone(record), baseUrl, route }
 }
 
-const windowsDirectories = createWin32Platform().matches()
-
-async function ensureDirectory(path: string): Promise<void> {
-  try {
-    if (windowsDirectories) {
-      windowsEnsurePrivateDirectorySync(path)
-      return
-    }
-    await mkdir(path, { recursive: true, mode: 0o700 })
-    await chmod(path, 0o700)
-    const stat = await lstat(path)
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('directory')
-  } catch {
-    throw new ConfigurationError('CONFIG_PERSIST_FAILED')
-  }
-}
-
-async function atomicWrite(path: string, contents: string): Promise<void> {
-  const parent = dirname(path)
-  await ensureDirectory(parent)
-  const temporary = join(
-    parent,
-    `.${FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
-  )
-  let handle: Awaited<ReturnType<typeof open>> | undefined
-  try {
-    handle = await open(
-      temporary,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600,
-    )
-    await handle.chmod(0o600)
-    await handle.writeFile(contents, 'utf8')
-    await handle.sync()
-    await handle.close()
-    handle = undefined
-    await renameWriteThrough(temporary, path, { noFollow: true })
-  } catch {
-    await handle?.close().catch(() => undefined)
-    await unlink(temporary).catch(() => undefined)
-    throw new ConfigurationError('CONFIG_PERSIST_FAILED')
-  }
-}
-
 export function createConfigurationService(
   options: ConfigurationServiceOptions,
 ): ConfigurationService &
   SessionDefaultsConfigurationService &
   ChildEnginesConfigurationService &
-  Required<Pick<ConfigurationService, 'application' | 'saveApplication' | 'modelSlots' | 'saveModelSlots'>> {
+  Required<
+    Pick<
+      ConfigurationService,
+      'application' | 'saveApplication' | 'modelSlots' | 'saveModelSlots' | 'skin' | 'saveSkin'
+    >
+  > {
   const chatModels = compatible.chatModelPolicy(isChatModelId, knownModel)
   const home = resolve(options.home)
   if (!PROFILE.test(options.profile)) throw new ConfigurationError('CONFIG_INVALID_INPUT')
   const profile = options.profile
   const profileDir =
     options.profileDir === undefined ? join(home, 'profiles', profile) : resolve(options.profileDir)
-  const configPath = join(profileDir, FILE)
+  const configPath = join(profileDir, CONFIGURATION_FILE)
   const lockPath = join(profileDir, LOCK_FILE)
   ensureDeploymentProxy()
   const request = options.request ?? deploymentFetch
@@ -685,23 +667,6 @@ export function createConfigurationService(
     provider: null,
     effect: 'new-sessions',
   })
-
-  const readJsonFile = async (path: string): Promise<unknown | undefined> => {
-    let raw: string
-    try {
-      raw = await readFile(path, 'utf8')
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-      throw new ConfigurationError('CONFIG_INVALID_STATE', path)
-    }
-    if (Buffer.byteLength(raw, 'utf8') > MAX_CONFIG_BYTES)
-      throw new ConfigurationError('CONFIG_INVALID_STATE', path)
-    try {
-      return JSON.parse(raw) as unknown
-    } catch {
-      throw new ConfigurationError('CONFIG_INVALID_STATE', path)
-    }
-  }
 
   const staticCatalogue = (entry: ConfigurationProvider): Promise<StaticCatalogue> => {
     const cacheKey = `${entry.id}:${getSubscriptionProvider(entry.id) === entry ? 'oauth' : 'api-key'}`
@@ -730,10 +695,16 @@ export function createConfigurationService(
   }
 
   const catalogFacts = (api: string, address: string, byId = true) =>
-    catalogueFacts(API_KEY_PROVIDER_REGISTRY, staticCatalogue, api, address, byId)
+    readModelCatalogueFacts(API_KEY_PROVIDER_REGISTRY, staticCatalogue, api, address, byId)
   const catalogInputs = (api: string, address: string) => catalogFacts(api, address, false).then(factsInputs)
 
-  const readCredential = configurationCredentialReader(home, credentialStore)
+  const rawReadCredential = configurationCredentialReader(home, credentialStore)
+  const readCredential = async (ref: string) => {
+    const target = ref.startsWith('account://')
+      ? resolveLinkedCredentialRef(ref, (await loadState())?.accounts)
+      : ref
+    return target ? rawReadCredential(target) : null
+  }
 
   const credentialFailure = (error: unknown, operation: 'read' | 'write') =>
     configurationCredentialFailure(home, error, operation)
@@ -916,11 +887,6 @@ export function createConfigurationService(
     const baseUrl = input.baseUrl === undefined ? (row?.baseUrl ?? parsed.baseUrl) : parsed.baseUrl
     validateEndpoint(parsed.entry, baseUrl)
     await requireEndpointCredential(baseUrl, row, parsed, readCredential)
-    if (isPayloadOnlyEntry(parsed.entry))
-      return testPayloadOnlyAccount(
-        { api: parsed.entry.api, baseUrl, model: parsed.model, credentialRef: parsed.credentialRef, row },
-        { request, signal: callerSignal ?? new AbortController().signal, readCredential },
-      )
     const list = (api: string, url: string, credential: string | undefined) =>
       fetchProviderModels({
         api,
@@ -933,6 +899,18 @@ export function createConfigurationService(
           throw new ConfigurationError('CONFIG_CREDENTIAL_REJECTED')
         throw error
       })
+    if (isPayloadOnlyEntry(parsed.entry))
+      return testPayloadOnlyAccount(
+        {
+          api: parsed.entry.api,
+          baseUrl,
+          model: parsed.model,
+          apiKey: parsed.apiKey,
+          credentialRef: parsed.credentialRef,
+          row,
+        },
+        { request, signal: callerSignal ?? new AbortController().signal, readCredential, list },
+      )
     if (compatible.isCompatibleEntry(parsed.entry))
       return chatModels.testCompatibleAccount(
         { entry: parsed.entry, baseUrl, apiKey: parsed.apiKey, row },
@@ -1199,13 +1177,8 @@ export function createConfigurationService(
           ? { ...entry, enabled: input.action === 'enable' }
           : entry,
       )
-    // A removed account's route never comes back, so clear the slots on it as settings would:
-    // fast follows the default account again, the verifier becomes an explicit "none".
     const modelSlots = structuredClone(state.modelSlots)
-    if (input.action === 'remove' && modelSlots) {
-      if (modelSlots.fast?.route === row.route) delete modelSlots.fast
-      if (modelSlots.verifier?.route === row.route) modelSlots.verifier = null
-    }
+    if (input.action === 'remove') pruneRemovedAccountSlots(modelSlots, id, row.route, accounts)
     const next: StoredConfiguration = {
       ...state,
       revision: state.revision + 1,
@@ -1375,8 +1348,20 @@ export function createConfigurationService(
         await persistState(next, true)
         return presentationSnapshot(next)
       }),
+    ...createSkinConfiguration(profileDir, serialized),
     async modelSlots() {
       return slotsSnapshot(await loadState())
+    },
+    /** Backend-only credential resolver for a configured account route; never exposed over RPC. */
+    async resolveRouteCredential(
+      route: string,
+    ): Promise<Readonly<{ baseUrl: string; apiKey: string; providerId: string }> | undefined> {
+      const state = await loadState()
+      const row = state?.accounts.find((account) => account.route === route && account.enabled)
+      if (!row) return undefined
+      const cred = await readCredential(row.credentialRef)
+      if (cred?.kind !== 'api-key' || !isUsableCredential(cred.value)) return undefined
+      return { baseUrl: row.baseUrl, apiKey: cred.value.trim(), providerId: row.id }
     },
     saveModelSlots: (input) =>
       serialized(async () => {
@@ -1461,7 +1446,9 @@ export function createConfigurationService(
         return { revision: next.revision, engines: structuredClone(next.childEngines ?? engines) }
       }),
     telemetrySecrets: async () =>
-      telemetryCredentialValues((await loadState())?.accounts ?? [], (ref) => credentialStore.read(ref)),
+      telemetryCredentialValues((await loadState())?.accounts ?? [], (ref) =>
+        ref.startsWith('account://') ? Promise.resolve(null) : credentialStore.read(ref),
+      ),
     async profileInput() {
       const state = await loadState()
       const secrets = { kind: 'file' as const, path: fileSecretsDir(home) }
@@ -1475,18 +1462,21 @@ export function createConfigurationService(
         enabled.map(async (row) => {
           const entry = providerFor(row.id, row.authType)
           if (!(await credentialAvailability(row)).credentialConfigured) return []
-          // A payload-only account has no provider catalogue to resolve against; its declared
-          // models render through the fixed payload template instead.
-          if (isPayloadOnlyEntry(entry)) return [payloadOnlyRoute(row, entry.api)]
+          if (isPayloadOnlyEntry(entry)) {
+            const effectiveRef = resolveLinkedCredentialRef(row.credentialRef, state.accounts)
+            return effectiveRef ? [payloadOnlyRoute({ ...row, credentialRef: effectiveRef }, entry.api)] : []
+          }
           if (compatible.isCompatibleEntry(entry))
             return [chatModels.compatibleRoute(row, entry.api, await catalogInputs(entry.api, row.baseUrl))]
           const catalogue = await staticCatalogue(entry)
           const byId = new Map(catalogue.records.map((record) => [record.id, record]))
-          const records = row.models.map((model) => {
+          const records: { record: ModelRecord; model: ConfigModel }[] = []
+          // Saved catalogues can outlive individual upstream models. Don't publish missing
+          // entries or alter the saved list; the selected model still has to resolve below.
+          for (const model of row.models) {
             const record = byId.get(model.id)
-            if (!record) throw new ConfigurationError('CONFIG_MODEL_UNAVAILABLE')
-            return { record, model }
-          })
+            if (record) records.push({ record, model })
+          }
           const selected = records.find(({ model }) => model.id === row.model)
           if (!selected) throw new ConfigurationError('CONFIG_MODEL_UNAVAILABLE')
           const selectedApi =

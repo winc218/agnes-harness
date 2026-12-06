@@ -6,6 +6,7 @@ import {
   type RuntimeErrorStage,
   RuntimeStatusStore,
 } from '@agnes/web-foundation/client-modules/runtime-status'
+import { backendResourceUrl } from '../remote-frontend.js'
 import { rowKey } from './reconcile/catalog.js'
 import type {
   ClientModuleLifecycleStep,
@@ -17,9 +18,16 @@ import type {
 } from './reconcile/contracts.js'
 import { createReconcileLifecycle } from './reconcile/lifecycle.js'
 import { createRosterNavigation } from './reconcile/navigation.js'
+import { validDocumentAdmission } from './reconcile/roster.js'
 import { prepareDocumentStyles } from './reconcile/styles.js'
 
 const DEFAULT_TIMEOUTS = { import: 15_000, styles: 15_000, apply: 15_000, dispose: 5_000 }
+type ReloadHint = { packageId: string; revision: string }
+type ReloadPlan = {
+  hints: ReadonlyMap<string, ReloadHint>
+  deferred: Set<ReadyClientModule>
+  work: Map<ReadyClientModule, Promise<void>>
+}
 
 /** Reuse immutable module URLs across roster rebinding; only explicit code changes bust ESM. */
 export function createModuleImportUrls() {
@@ -56,7 +64,7 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
     ((url: string) => {
       // A repeated session binding may use the same reviewed code. Explicit hot reload and
       // same-URL revisions advance the query token; normal rebinding reuses the ESM namespace.
-      return import(/* @vite-ignore */ importUrls.resolve(url))
+      return import(/* @vite-ignore */ backendResourceUrl(importUrls.resolve(url)))
     })
   const prepareStyles = options.prepareStyles ?? prepareDocumentStyles
   const moduleCache = options.moduleCache ?? { delete: () => undefined }
@@ -64,7 +72,24 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
   const packages = new Map<string, PackageState>()
   const statuses = new RuntimeStatusStore()
   const navigation = createRosterNavigation(locale)
-  ctx.effect(() => () => navigation.retain(new Set()))
+  let generation = 0
+  let disposed = false
+  const startedExceptions = new Map<string, ReadyClientModule>()
+  let reloadRequired = false
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let retryIdentity: string | undefined
+  let retryAttempt = 0
+  const pendingReloads = new Map<string, ReloadHint>()
+  let blockedPackages = new Set<string>()
+  ctx.effect(() => () => {
+    disposed = true
+    clearTimeout(retryTimer)
+    pendingReloads.clear()
+    generation++
+    latestRead?.replace()
+    for (const state of packages.values()) state.attempt?.abort()
+    navigation.retain(new Set())
+  })
 
   async function lifecycle(step: ClientModuleLifecycleStep, packageId: string): Promise<void> {
     await options.onLifecycleStep?.(step, packageId)
@@ -83,6 +108,8 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
         ownerRowId: undefined,
         fiber: undefined,
         styles: undefined,
+        retainsMountedDuringAttempt: false,
+        attempt: undefined,
         draining: undefined,
         rosterPresent: false,
         cleanup: { fiber: undefined, styles: undefined },
@@ -152,6 +179,9 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
   })
   const { applyTarget, disposeCleanup } = createReconcileLifecycle({
     identity: () => source.identity?.(),
+    beginImport(rowId, target) {
+      if (target.documentAdmission.kind === 'approved-presentation') startedExceptions.set(rowId, target)
+    },
     ctx,
     registry,
     timeouts,
@@ -248,15 +278,70 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
     return blocked
   }
 
+  function stopVisibleStyles(state: PackageState): void {
+    state.retainsMountedDuringAttempt = false
+    state.attempt?.abort()
+    try {
+      state.styles?.dispose()
+      state.styles = undefined
+    } catch {
+      console.warn('[client-modules] retired stylesheet disposal failed')
+    }
+  }
+
+  function selectRoster(roster: ClientRoster): ClientRoster {
+    const modules = roster.modules.filter((mod) =>
+      validDocumentAdmission(mod.documentAdmission, mod.contentDigest),
+    )
+    if (roster.presentationUnavailable !== 'roster' && !reloadRequired && startedExceptions.size) {
+      const byRow = new Map(modules.map((mod) => [rowKey(mod), mod]))
+      reloadRequired = [...startedExceptions].some(([rowId, previous]) => {
+        const next = byRow.get(rowId)
+        return (
+          next?.documentAdmission.kind !== 'approved-presentation' ||
+          next.documentAdmission.bindingDigest !== previous.documentAdmission.bindingDigest ||
+          next.contentDigest !== previous.contentDigest ||
+          next.binding?.activationId !== previous.binding?.activationId ||
+          next.revision !== previous.revision ||
+          next.entryUrl !== previous.entryUrl
+        )
+      })
+      if (reloadRequired) source.reloadRequired?.()
+    }
+    if (!reloadRequired && !roster.presentationUnavailable) return { ...roster, modules }
+    const { application: _application, ...facts } = roster
+    return { ...facts, modules: modules.filter((mod) => mod.documentAdmission.kind === 'release') }
+  }
+
+  function projectBlockedStatuses(roster: ClientRoster): void {
+    const blocked = new Set<string>()
+    for (const status of roster.statuses) {
+      if (status.state !== 'blocked' || status.reason !== 'native-ui-not-admitted') continue
+      if (blocked.has(status.packageId)) continue
+      blocked.add(status.packageId)
+      const key = `admission:${status.packageId}`
+      statuses.set(
+        {
+          packageId: status.packageId,
+          revision: status.installedRevision,
+          phase: 'idle',
+          reason: 'native-ui-not-admitted',
+        },
+        key,
+      )
+    }
+    for (const packageId of blockedPackages)
+      if (!blocked.has(packageId)) statuses.delete(`admission:${packageId}`)
+    blockedPackages = blocked
+  }
+
   /**
    * Decide what each package should be doing and hand the work to that package's own queue. This
    * returns as soon as the work is enqueued: planning never awaits an import, a stylesheet fetch,
    * an apply or a teardown, so one slow module cannot delay another module's change.
    */
-  function plan(roster: ClientRoster, reload?: { packageId: string; revision: string }): Promise<void>[] {
-    const wanted = new Map(
-      roster.modules.filter((mod) => !mod.intelligentComponents?.length).map((mod) => [rowKey(mod), mod]),
-    )
+  function plan(roster: ClientRoster, reloads?: ReloadPlan): Promise<void>[] {
+    const wanted = new Map(roster.modules.map((mod) => [rowKey(mod), mod]))
     const blockedRows = migrateRosterAliases(roster.rowAliases, wanted)
     // A generation rebuild can withdraw executable rows before their replacement is ready.
     // Keep only their host-owned declarations; old module authority is still revoked below.
@@ -290,6 +375,7 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
         const previous = state.active ?? state.target
         const declaration = previous && navigation.describe(previous)
         state.target = undefined
+        stopVisibleStyles(state)
         state.cleanup = {
           fiber: state.cleanup.fiber ?? state.fiber,
           styles: state.cleanup.styles ?? state.styles,
@@ -330,6 +416,7 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
       state.rosterPresent = false
       fail(rowId, state, 'row-alias')
     }
+    if (!reloads) return waits
     for (const [rowId, mod] of wanted) {
       if (blockedRows.has(rowId)) continue
       const state = stateOf(rowId)
@@ -337,21 +424,25 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
       const unchanged =
         state.active?.revision === mod.revision &&
         state.active.entryUrl === mod.entryUrl &&
+        state.active.contentDigest === mod.contentDigest &&
+        state.active.documentAdmission.bindingDigest === mod.documentAdmission.bindingDigest &&
+        state.active.documentAdmission.kind === mod.documentAdmission.kind &&
         JSON.stringify(state.active.binding) === JSON.stringify(mod.binding) &&
         JSON.stringify(state.active.presentationRoleBindings) ===
           JSON.stringify(mod.presentationRoleBindings) &&
         state.phase === 'active'
-      const pending =
-        state.target?.revision === mod.revision &&
-        state.target.entryUrl === mod.entryUrl &&
-        JSON.stringify(state.target.binding) === JSON.stringify(mod.binding) &&
-        JSON.stringify(state.target.presentationRoleBindings) ===
-          JSON.stringify(mod.presentationRoleBindings) &&
-        (state.phase === 'loading' || state.phase === 'active')
-      const forced = reload?.packageId === mod.packageId && reload.revision === mod.revision
-      if (!forced && (unchanged || pending)) continue
+      const reload = reloads.hints.get(mod.packageId)
+      const forced =
+        mod.documentAdmission.kind === 'release' &&
+        reload?.packageId === mod.packageId &&
+        reload.revision === mod.revision
+      if (!forced && unchanged) continue
       const previous = [state.active, state.target].find((item) => item?.entryUrl === mod.entryUrl)
-      if (forced || (previous?.entryUrl === mod.entryUrl && previous.revision !== mod.revision))
+      if (
+        forced ||
+        (previous?.entryUrl === mod.entryUrl &&
+          (previous.revision !== mod.revision || previous.contentDigest !== mod.contentDigest))
+      )
         importUrls.invalidate(mod.entryUrl)
       const declaration = navigation.describe(mod)
       if (
@@ -368,7 +459,10 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
         else updateContributionAvailability(registrationOwner(rowId, state), mod.binding)
       }
       try {
-        if (state.active) removeOwner(registrationOwner(rowId, state))
+        if (!unchanged) {
+          stopVisibleStyles(state)
+          if (state.active) removeOwner(registrationOwner(rowId, state))
+        }
         if (
           state.phase !== 'failed' &&
           navigation.prepare(
@@ -379,13 +473,19 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
             },
             Boolean(state.active),
           )
-        )
+        ) {
+          reloads.deferred.add(mod)
           continue
+        }
       } catch {
         fail(rowId, state, 'apply')
         continue
       }
-      waits.push(applyTarget(rowId, state, mod))
+      // Exact same-authority HMR can keep the mounted release until replacement is ready.
+      state.retainsMountedDuringAttempt = unchanged
+      const applied = applyTarget(rowId, state, mod)
+      if (forced) reloads.work.set(mod, applied)
+      waits.push(applied)
     }
     return waits
   }
@@ -393,45 +493,198 @@ export function createReconciler(options: ReconcilerOptions): ClientReconciler {
   // Queries may overlap; only the newest request in the same selection may commit. Planning
   // is ordered, while each module keeps its independent lifecycle/loading queue.
   let planning: Promise<void> = Promise.resolve()
-  let generation = 0
-  let scope: string | undefined
-  function runDiff(reload?: { packageId: string; revision: string }): Promise<void> {
-    const request = ++generation
-    const identity = source.identity?.()
-    if (identity !== scope) {
-      scope = identity
-      // Retire pending work from the old scope. Active root modules stay mounted until the
-      // authoritative roster changes them; a session switch alone must not tear down their UI.
-      for (const [rowId, state] of packages) {
-        if (state.phase !== 'loading') continue
-        state.epoch++
-        state.target = undefined
-        setPhase(rowId, state, state.active ? 'active' : 'idle')
+  let latestRead:
+    | {
+        identity: string | undefined
+        request: number
+        pending: boolean
+        work: Promise<void>
+        replaced: Promise<void>
+        replace(): void
       }
+    | undefined
+
+  async function awaitLatest(read: NonNullable<typeof latestRead>): Promise<void> {
+    for (;;) {
+      try {
+        await Promise.race([read.work, read.replaced])
+      } catch (error) {
+        if (!disposed && latestRead === read && read.request === generation) throw error
+      }
+      if (disposed) return
+      if (latestRead === read) {
+        // The caller of an abandoned selection uses its own binding guard. It need not start
+        // an authority read for the next selection merely to finish cleanup of this one.
+        if (read.identity !== source.identity?.() || read.request === generation) return
+        // A push may revoke a read before its coalesced replacement starts. Do not report ready.
+        await read.replaced
+        if (disposed) return
+      }
+      if (latestRead) read = latestRead
     }
-    const read = Promise.resolve().then(() => source.list())
-    const planned = read.then(
-      (roster) => {
-        const commit = planning.then(() => {
-          if (request !== generation || identity !== source.identity?.()) return []
-          source.commit?.(roster)
-          return plan(roster, reload)
-        })
-        planning = commit.then(
-          () => undefined,
-          () => undefined,
-        )
-        return commit
-      },
-      () => [],
+  }
+  function commitRoster(
+    request: number,
+    identity: string | undefined,
+    raw: ClientRoster | undefined,
+  ): Promise<Promise<void>[]> {
+    const commit = planning.then(() => {
+      if (request !== generation || identity !== source.identity?.()) return []
+      const roster = selectRoster(
+        raw ?? {
+          revision: '',
+          // An unreadable grant is not a withdrawal. Suspend exceptions and pending targets,
+          // retaining their imported identities for verification when authority can be read again.
+          presentationUnavailable: 'roster',
+          modules: [...packages.values()].flatMap(({ active, phase }) =>
+            phase === 'active' && active?.documentAdmission.kind === 'release' ? [active] : [],
+          ),
+          statuses: [],
+        },
+      )
+      const reloads: ReloadPlan = { hints: new Map(pendingReloads), deferred: new Set(), work: new Map() }
+      const waits = plan(roster, raw ? reloads : undefined)
+      source.commit?.(roster)
+      projectBlockedStatuses(roster)
+      if (raw && !raw.presentationUnavailable) retryAttempt = 0
+      else retryAuthorityRead(request, identity)
+      return raw && reloads.hints.size ? [...waits, settleReloads(request, identity, roster, reloads)] : waits
+    })
+    planning = commit.then(
+      () => undefined,
+      () => undefined,
     )
-    return planned.then(async (waits) => {
+    return commit
+  }
+
+  async function settleReloads(
+    request: number,
+    identity: string | undefined,
+    roster: ClientRoster,
+    reloads: ReloadPlan,
+  ): Promise<void> {
+    await Promise.all(
+      [...reloads.hints].map(async ([packageId, hint]) => {
+        const targets = roster.modules.filter(
+          (mod) =>
+            mod.packageId === packageId &&
+            mod.revision === hint.revision &&
+            mod.documentAdmission.kind === 'release',
+        )
+        // A slow unrelated module must not keep an already completed reload pending.
+        await Promise.allSettled(targets.flatMap((mod) => reloads.work.get(mod) ?? []))
+        if (
+          request !== generation ||
+          identity !== source.identity?.() ||
+          pendingReloads.get(packageId) !== hint
+        )
+          return
+        const transitioning = roster.statuses.some(
+          (status) =>
+            status.packageId === packageId &&
+            (status.state === 'pending-activation' ||
+              (status.state === 'blocked' && status.reason === 'backend-revision-unavailable')),
+        )
+        // Cancellation is not completion. Keep a consumed hint across authority reads until
+        // every matching row mounts, or a fresh roster conclusively retires its target.
+        // An unopened lazy page already has its import URL invalidated; no mount is due yet.
+        const settled = targets.length
+          ? targets.every((mod) => {
+              const state = packages.get(rowKey(mod))
+              return reloads.deferred.has(mod) || (state?.phase === 'active' && state.active === mod)
+            })
+          : !roster.presentationUnavailable && !transitioning
+        if (settled) pendingReloads.delete(packageId)
+      }),
+    )
+  }
+
+  function retryAuthorityRead(request: number, identity: string | undefined): void {
+    if (reloadRequired || source.available?.() !== true) return
+    const delay = [1000, 2000, 5000][retryAttempt]
+    if (delay === undefined) return
+    retryAttempt++
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined
+      if (disposed || request !== generation || identity !== source.identity?.() || !source.available?.())
+        return
+      void runDiff().catch(() => console.warn('[client-modules] authority retry failed'))
+    }, delay)
+  }
+
+  function retirePending(): number {
+    const request = ++generation
+    // No queued import, stylesheet preparation or activation may use authority that is being reread.
+    for (const [rowId, state] of packages) {
+      if (state.phase !== 'loading') continue
+      state.epoch++
+      state.target = undefined
+      state.attempt?.abort()
+      try {
+        if (!state.active) removeOwner(registrationOwner(rowId, state))
+      } catch {
+        console.warn('[client-modules] pending module revocation failed')
+      }
+      const mounted = state.retainsMountedDuringAttempt
+      state.retainsMountedDuringAttempt = false
+      setPhase(rowId, state, mounted ? 'active' : 'idle')
+    }
+    return request
+  }
+
+  function runDiff(reload?: ReloadHint, join = false): Promise<void> {
+    if (disposed) return Promise.resolve()
+    const identity = source.identity?.()
+    if (identity !== retryIdentity) {
+      retryIdentity = identity
+      retryAttempt = 0
+      pendingReloads.clear()
+    }
+    if (reload) pendingReloads.set(reload.packageId, reload)
+    // Readiness callers may share the same in-flight authority read. Invalidation and reload
+    // always retire pending work and reread; they must not reuse a possibly revoked grant.
+    if (
+      join &&
+      identity !== undefined &&
+      latestRead?.pending &&
+      latestRead.identity === identity &&
+      latestRead.request === generation
+    )
+      return awaitLatest(latestRead)
+    clearTimeout(retryTimer)
+    retryTimer = undefined
+    const request = retirePending()
+    const planned = Promise.resolve()
+      .then(() => source.list())
+      .then(
+        (roster) => commitRoster(request, identity, roster),
+        () => commitRoster(request, identity, undefined),
+      )
+    const work = planned.then(async (waits) => {
       await Promise.allSettled(waits)
     })
+    let replace = () => {}
+    const replaced = new Promise<void>((resolve) => {
+      replace = resolve
+    })
+    const read = { identity, request, pending: true, work, replaced, replace }
+    const previous = latestRead
+    latestRead = read
+    previous?.replace()
+    void work.then(
+      () => {
+        read.pending = false
+      },
+      () => {
+        read.pending = false
+      },
+    )
+    return awaitLatest(read)
   }
 
   return {
-    reconcileNow: () => runDiff(),
+    retirePending,
+    reconcileNow: () => runDiff(undefined, true),
     invalidate: () => runDiff(),
     reload: (packageId, revision) => runDiff({ packageId, revision }),
     snapshot() {

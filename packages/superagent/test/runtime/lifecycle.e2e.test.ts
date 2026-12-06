@@ -20,7 +20,7 @@ const cleanups: (() => Promise<unknown> | unknown)[] = []
 afterAll(stopAllDaemons)
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
-})
+}, 90_000)
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 async function until<T>(label: string, probe: () => Promise<T> | T, ms = 60_000): Promise<NonNullable<T>> {
@@ -297,4 +297,5 @@ it('disable mid-turn stops the push, the job and the queue; enable reconciles by
   await second.lifecycle.ticketEnded('T-1')
   expect(await listed(), 'the retired ticket loses its workspace').not.toContain(ticketDir)
   await daemon.stop()
-}, 240_000)
+  // Windows runners take up to about 190 s here; leave the same room as the identity flow.
+}, 480_000)

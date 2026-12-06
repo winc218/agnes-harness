@@ -55,7 +55,7 @@ node "$AGH_SOURCE/agnes.mjs" --new -p 'call plugin_hello_tool'
 
 CLI 和 daemon 仅在没有已保存 profile 或显式 provider 配置的全新 local-dev 安装中选择教学回退 route `demo`、model `demo-model`。它是确定性的免联网教学模型：点名可用工具后，按 schema 生成示例参数并调用，再展示真实结果。也可直接提交 `call plugin_hello_tool {"message":"hello"}`。无法构造合法参数时会提示修正；可选的启用检查见第 5 步；推理任务请配置真实模型。
 
-`--new` 用最新插件代际创建新会话，print 模式在 stderr 显示会话 key。普通 `agh -p` 仍复用工作区会话。用 `agh tools --session <key>` 查看指定会话，加 `--json` 输出 schema 和来源。SDK 使用 `await session.tools()`；本地 admin API 使用 `GET /admin/api/tools/<编码后的会话 key>`。
+`--new` 用最新插件代际创建新会话，print 模式在 stderr 显示会话 key。每次 `agh -p` 运行都新建会话，除非使用 `--continue` 或 `--resume`。用 `agh tools --session <key>` 查看指定会话，加 `--json` 输出 schema 和来源。SDK 使用 `await session.tools()`；本地 admin API 使用 `GET /admin/api/tools/<编码后的会话 key>`。
 
 ## 5. 可选验证：检查工具
 
@@ -125,7 +125,7 @@ linker 可重复执行。model-adapter 模板使用公共合同测试数据，�
 
 该字段可选，按精确的公共模块名声明兼容版本。范围语法同扩展 `apiRange`：精确版本、`*`、`^`、`~`、空格连接的比较条件和 `x` 通配；不支持范围并集或预发布版本。AGH 在执行模块前校验。
 
-Host 提供 `@agnes/plugin-runtime` 作者导出、`@agnes/extension-api`、`@agnes/protocol`、`@agnes/observability/contract`、`@agnes/intelligent-ui-contract`、`@agnes/git-worktree-contract`、`@agnes/plugin-runtime/deferred-contract`、`@agnes/cordis`、`@sinclair/typebox` 及其 `/value`、`/compiler` 子路径，不提供 Host 内部或 testkit。安装快照和本地插件共用这些公共命名空间。请从这些合同路径导入 kind token，保持 loader 重载前后的身份一致。
+模型子系统还为模型插件提供 `@agnes/ai/model-adapter`（`PiAdapter`、`isChatModelId`、`getModelCatalogueFacts`）。Host 提供 `@agnes/plugin-runtime` 作者导出、`@agnes/extension-api`、`@agnes/protocol`、`@agnes/observability/contract`、`@agnes/intelligent-ui-contract`、`@agnes/git-worktree-contract`、`@agnes/plugin-runtime/deferred-contract`、`@agnes/cordis`、`@sinclair/typebox` 及其 `/value`、`/compiler` 子路径，不提供 Host 内部或 testkit。安装快照和本地插件共用这些公共命名空间。请从这些合同路径导入 kind token，保持 loader 重载前后的身份一致。
 
 其他依赖由作者打包，或放入包自身声明的依赖树。本地发现不安装依赖，源码快照省略 `node_modules`，所以复制插件前执行 npm install 不足以分发它。缺模块错误指出依赖并建议打包／安装；版本错误提示调整 SDK 范围或升级 AGH。
 

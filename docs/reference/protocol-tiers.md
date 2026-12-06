@@ -159,6 +159,7 @@ Package administration, resource control, configuration, scheduling, diagnostics
 
 ### Credentials
 
+- `_agnes/v1/admin.cloud.authorize`
 - `_agnes/v1/admin.credentials.list`
 - `_agnes/v1/admin.credentials.create`
 - `_agnes/v1/admin.credentials.set`
@@ -216,6 +217,7 @@ Package administration, resource control, configuration, scheduling, diagnostics
 - `_agnes/v1/packages.catalog.list`
 - `_agnes/v1/packages.catalog.get`
 - `_agnes/v1/packages.provenance`
+- `_agnes/v1/packages.docs.get`
 - `_agnes/v1/packages.sourcePolicy`
 - `_agnes/v1/packages.skillImport`
 - `_agnes/v1/applications.get`
@@ -242,8 +244,11 @@ Package administration, resource control, configuration, scheduling, diagnostics
 
 - `_agnes/v1/skins.list`
 - `_agnes/v1/skins.read`
+- `_agnes/v1/skins.select`
 - `_agnes/v1/clientModules.list`
 - `_agnes/v1/clientModules.read`
+- `_agnes/v1/clientModules.uiEntries`
+- `_agnes/v1/clientModules.frontendPublication`
 - `_agnes/v1/clientModules.callService`
 - `_agnes/v1/clientModules.callEffect`
 
@@ -352,3 +357,10 @@ Package administration, resource control, configuration, scheduling, diagnostics
 - `_agnes/v1/schedules.archive`
 - `_agnes/v1/schedules.control`
 - `_agnes/v1/schedules.history`
+
+Runtime version checks (admin; authenticated local Unix management only):
+
+- `_agnes/v1/runtime.version.get`
+- `_agnes/v1/runtime.update.check`
+
+Both methods accept only an empty object. The local backend anonymously compares the embedded running commit with the fixed official repository's `main` reference, without GitHub REST API calls, credentials or an installed Git executable. There is no update-notes or installation method.

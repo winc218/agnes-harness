@@ -1,7 +1,7 @@
 import type { ToolResult } from '@agnes/extension-api'
 import { defineTool } from '@agnes/plugin-runtime'
 import { Type } from '@sinclair/typebox'
-import { guardOutput, refBlock } from '../../tools-core/src/guards/output.js'
+import { guardOutput, refBlock, withTruncation } from '../../tools-core/src/guards/output.js'
 import { renderHtml } from './render.js'
 
 const NOTICE =
@@ -52,7 +52,9 @@ export const webFetchTool = defineTool({
         truncation: { ...response.truncation, output: guarded.truncated },
       }
       return {
+        ...(nonSuccess ? { isError: true } : {}),
         content: [{ type: 'text', text: guarded.text }, ...(guarded.ref ? [refBlock(guarded.ref)] : [])],
+        ...withTruncation(undefined, guarded),
         details,
       }
     } catch (error) {

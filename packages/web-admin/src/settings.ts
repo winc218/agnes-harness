@@ -47,14 +47,15 @@ import {
   showSettingsDialog,
 } from './settings/dialog.js'
 import { reportAccountSaved } from './settings/feedback.js'
-import { modelSlotsPanel } from './settings/model-slots.js'
+import { setMediaSettingsBinding } from './settings/media-models.js'
+import { createSideRegionsMount } from './settings/model-extras.js'
 import { isSideProvider } from './settings/side-models/model.js'
-import { sideModelsPanel } from './settings/side-models.js'
 
 export type SettingsControllerOptions = {
   client: Client
   onSaved(snapshot: ConfigSnapshot): Promise<void>
   onError(error: unknown): void
+  beforeOpen?(): boolean
   /** The dialog has just opened; its host owns the URL. */
   onOpen?(): void
   /** The dialog was open and has just closed, by any route. */
@@ -784,6 +785,7 @@ export function createSettingsController(options: SettingsControllerOptions): Se
     revision += 1
     testGeneration += 1
     testPending = false
+    accountStep = 'connection'
     updateButtons()
     if (!accountPage.leave() && accountDialog) setDialogOpen(accountDialog, false)
   }
@@ -827,30 +829,22 @@ export function createSettingsController(options: SettingsControllerOptions): Se
       if (current(token)) updateButtons()
     }
   }
-  let renderedSlots: HTMLElement | undefined
-  let renderedSideModels: HTMLElement | undefined
+  const mountSideRegions = createSideRegionsMount(tr)
+  const onSideSaved = async (saved: ConfigSnapshot) => {
+    await options.onSaved(saved)
+    configuration = saved
+    renderAccounts()
+  }
+  const sideBinding = () => ({
+    client: options.client.config,
+    configuration,
+    canSave:
+      connected && configuration !== undefined && !savePending && !testPending && loadPhase !== 'error',
+    onSaved: onSideSaved,
+  })
+  setMediaSettingsBinding(sideBinding())
   const renderAccounts = (): void => {
-    const slotsHost = optionalElement('config-auxiliary-models', 'div')
-    if (renderedSlots && renderedSlots !== slotsHost) unmountRegion(renderedSlots)
-    renderedSlots = slotsHost
-    if (slotsHost) renderRegion(slotsHost, modelSlotsPanel(configuration, tr))
-    const sideHost = optionalElement('config-side-models', 'div')
-    if (renderedSideModels && renderedSideModels !== sideHost) unmountRegion(renderedSideModels)
-    renderedSideModels = sideHost
-    if (sideHost)
-      renderRegion(
-        sideHost,
-        sideModelsPanel({
-          client: options.client.config,
-          configuration,
-          canSave: connected && !savePending && !testPending,
-          onSaved: async (saved) => {
-            await options.onSaved(saved)
-            configuration = saved
-            renderAccounts()
-          },
-        }),
-      )
+    mountSideRegions(sideBinding())
     const guard = optionalElement('config-account-guard', 'p')
     if (guard) guard.hidden = !editingId || editingId !== configuration?.defaultAccountId
     const currentAccountList = accountList()
@@ -985,6 +979,7 @@ export function createSettingsController(options: SettingsControllerOptions): Se
   ui.test.addEventListener('click', () => void test())
   ui.form.addEventListener('submit', (event) => {
     event.preventDefault()
+    if (!inlineHost && !accountPage.isOpen() && !accountDialog?.open) return
     if (accountStep === 'provider') {
       accountStep = 'connection'
       updateButtons()
@@ -1023,7 +1018,13 @@ export function createSettingsController(options: SettingsControllerOptions): Se
   updateButtons()
 
   const open = (): Promise<void> => {
-    if (opening || !ui.dialog.isConnected || !ui.models.isConnected) return opening ?? Promise.resolve()
+    if (
+      options.beforeOpen?.() ||
+      (opening && ui.dialog.open) ||
+      !ui.dialog.isConnected ||
+      !ui.models.isConnected
+    )
+      return opening ?? Promise.resolve()
     if (!ui.dialog.open) {
       const active = document.activeElement
       focusReturn = focusable(active) ? active : null

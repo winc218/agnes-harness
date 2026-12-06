@@ -3,6 +3,7 @@ export * from './application-contract.js'
 export { type PackageAuditEvent, type PackageAuditSink, readRemovedPackageIds } from './audit.js'
 export { AuthoringCandidates, type AuthoringTestRunner } from './authoring-candidates.js'
 export * from './bundle-contract.js'
+export { bundleRequiredMcp } from './bundle-mcp-requirements.js'
 export {
   type BundledReleaseEntry,
   bundledReleaseEntry,
@@ -26,6 +27,7 @@ export {
 export * from './capabilities.js'
 export * from './catalog.js'
 export * from './client-assets.js'
+export * from './client-release.js'
 export { demoProvider } from './demo-provider.js'
 export * from './deployment-refs.js'
 export * from './entry-path.js'
@@ -43,6 +45,7 @@ export {
   type InstalledInventory,
   type InstalledPackage,
   type InventoryVerificationCache,
+  isConfigurationOnlyPackage,
   isReservedRowIdPackageError,
   isRuntimePackageEligible,
   isSnapshotPackageEligible,
@@ -81,6 +84,12 @@ export {
 } from './provenance.js'
 export { publishModelAdapterCatalog, readPublishedModelAdapters } from './published-model-adapters.js'
 export * from './release-policy.js'
+export {
+  DEFAULT_REMOTE_CATALOG_BASE,
+  marketplaceSkillDocument,
+  REMOTE_CATALOG_BASE_ENV,
+  remoteCatalogBase,
+} from './remote-catalog-source.js'
 export type {
   RuntimePin,
   RuntimePinPurpose,

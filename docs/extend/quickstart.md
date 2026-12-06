@@ -55,7 +55,7 @@ node "$AGH_SOURCE/agnes.mjs" --new -p 'call plugin_hello_tool'
 
 CLI and daemon boot select a teaching fallback only for a fresh local-dev installation without a saved profile or explicit provider configuration: route `demo`, model `demo-model`. The labeled, deterministic adapter calls a named available tool with schema-derived example arguments, then reports its real result. You can provide explicit arguments, for example `call plugin_hello_tool {"message":"hello"}`. Unsupported schemas produce a helpful refusal. Optional activation checks are in step 5. Configure a real model for reasoning.
 
-`--new` creates a fresh session using the latest published plugins; print mode reports its session key on stderr. Ordinary `agh -p` keeps workspace-session reuse. Inspect a pinned session with `agh tools --session <key>` (add `--json` for schemas and origins). SDK callers use `await session.tools()`; local admin callers use `GET /admin/api/tools/<encoded-session-key>`.
+`--new` creates a fresh session using the latest published plugins; print mode reports its session key on stderr. Every `agh -p` run starts a new session unless you pass `--continue` or `--resume`. Inspect a pinned session with `agh tools --session <key>` (add `--json` for schemas and origins). SDK callers use `await session.tools()`; local admin callers use `GET /admin/api/tools/<encoded-session-key>`.
 
 ## 5. Optional verification: inspect tools
 
@@ -125,7 +125,7 @@ Templates declare their SDK requirements in `package.json`:
 
 This optional field maps exact public module specifiers to compatible versions. It uses the same range syntax as extension `apiRange`: exact versions, `*`, `^`, `~`, comparators separated by spaces, and `x` wildcards; unions and prereleases are unsupported. AGH checks the declaration before evaluating a package.
 
-The supplied modules are `@agnes/plugin-runtime` (author exports), `@agnes/extension-api`, `@agnes/protocol`, `@agnes/observability/contract`, `@agnes/intelligent-ui-contract`, `@agnes/git-worktree-contract`, `@agnes/plugin-runtime/deferred-contract`, `@agnes/cordis`, `@sinclair/typebox`, `@sinclair/typebox/value` and `@sinclair/typebox/compiler`. Host internals and testkit subpaths are not supplied. Installed snapshots and local plugins share these namespaces. Import kind tokens from these contract paths so loader reloads retain their identity.
+The model subsystem also supplies `@agnes/ai/model-adapter` (`PiAdapter`, `isChatModelId`, `getModelCatalogueFacts`) for installed model plugins. The supplied modules are `@agnes/plugin-runtime` (author exports), `@agnes/extension-api`, `@agnes/protocol`, `@agnes/observability/contract`, `@agnes/intelligent-ui-contract`, `@agnes/git-worktree-contract`, `@agnes/plugin-runtime/deferred-contract`, `@agnes/cordis`, `@sinclair/typebox`, `@sinclair/typebox/value` and `@sinclair/typebox/compiler`. Host internals and testkit subpaths are not supplied. Installed snapshots and local plugins share these namespaces. Import kind tokens from these contract paths so loader reloads retain their identity.
 
 Bundle other dependencies for distribution, or supply them in the package's own declared dependency tree. Local discovery does not install dependencies, and source snapshots omit `node_modules`; merely running npm install before copying a plugin is insufficient. Missing-module errors name the dependency and suggest bundling/installing it; version errors suggest a compatible SDK range or AGH upgrade.
 

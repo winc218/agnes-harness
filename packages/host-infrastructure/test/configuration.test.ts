@@ -290,6 +290,100 @@ it('reads a saved Kimi Coding row at the pre-1.3 default address as the current 
   expect((await (await rewrite(custom)).get()).provider?.baseUrl).toBe(custom)
 })
 
+it('retains saved Qwen credential destinations and keeps surviving model selections usable', async () => {
+  const current = 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1'
+  const legacy = 'https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1'
+  const model = 'qwen3.8-max'
+  const requests: Request[] = []
+  const request: typeof fetch = async (input, init) => {
+    requests.push(new Request(input, init))
+    return new Response(JSON.stringify({ data: [{ id: model }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  const root = await home()
+  const service = createConfigurationService({ home: root, profile: 'local-dev', request })
+  const created = await service.save({ providerId: 'qwen', apiKey: 'qwen-test-value', model })
+  expect(created.provider?.baseUrl).toBe(current)
+  const configPath = await savedModelPath(root)
+  const stored = JSON.parse(await readFile(configPath, 'utf8')) as {
+    accounts: [{ baseUrl: string; model: string; models: { id: string; name: string }[] }]
+  }
+  const row = stored.accounts[0]
+  const retired = ['deepseek-v3.2', 'deepseek-v4-flash'] as const
+  row.models.push(...retired.map((id) => ({ id, name: id })))
+  const reload = async () => {
+    await writeFile(configPath, JSON.stringify(stored))
+    return createConfigurationService({ home: root, profile: 'local-dev', request })
+  }
+
+  const sameHostCustom = `${legacy}/custom`
+  const custom = 'https://qwen-gateway.example.test/compatible-mode/v1'
+  for (const saved of [legacy, sameHostCustom, custom]) {
+    row.baseUrl = saved
+    const reloaded = await reload()
+    expect((await reloaded.get()).provider?.baseUrl).toBe(saved)
+    expect((await reloaded.profileInput()).provider?.routes?.[0]).toMatchObject({
+      route: 'qwen',
+      api: 'openai-completions',
+      baseUrl: saved,
+      models: [{ id: model, baseUrl: saved }],
+    })
+    await expect(reloaded.test({ providerId: 'qwen' })).resolves.toMatchObject({ verified: true })
+    expect(requests.at(-1)?.url).toBe(`${saved}/models?detail=true`)
+    expect(requests.at(-1)?.headers.get('authorization')).toBe('Bearer qwen-test-value')
+  }
+
+  row.baseUrl = legacy
+  const previous = await reload()
+  const move = { providerId: 'qwen', baseUrl: current }
+  const requestsBeforeMove = requests.length
+  await expect(previous.test(move)).rejects.toMatchObject({ code: 'CONFIG_CREDENTIAL_REQUIRED' })
+  await expect(previous.save({ ...move, model })).rejects.toMatchObject({
+    code: 'CONFIG_CREDENTIAL_REQUIRED',
+  })
+  expect(requests).toHaveLength(requestsBeforeMove)
+  await expect(previous.test({ ...move, apiKey: 'qwen-new-value' })).resolves.toMatchObject({
+    verified: true,
+  })
+  expect(requests.at(-1)?.url).toBe(`${current}/models?detail=true`)
+  expect(requests.at(-1)?.headers.get('authorization')).toBe('Bearer qwen-new-value')
+  expect((await previous.get()).provider?.baseUrl).toBe(legacy)
+
+  for (const id of retired) {
+    row.model = id
+    await expect((await reload()).profileInput()).rejects.toMatchObject({ code: 'CONFIG_MODEL_UNAVAILABLE' })
+  }
+})
+
+it('keeps an OpenRouter account usable when a secondary model leaves the installed catalogue', async () => {
+  const entry = getApiKeyProvider('openrouter')
+  const model = (await entry?.createAdapter())?.models('openrouter')[0]?.id
+  if (!model) throw new Error('openrouter catalogue is empty')
+  const server = await fixture(model)
+  const root = await home()
+  const service = createConfigurationService({ home: root, profile: 'local-dev' })
+  await service.save({
+    providerId: 'openrouter',
+    baseUrl: server.baseUrl,
+    apiKey: 'or-test-value',
+    model,
+  })
+  const configPath = await savedModelPath(root)
+  const stored = JSON.parse(await readFile(configPath, 'utf8')) as {
+    accounts: [{ models: { id: string; name: string }[] }]
+  }
+  const retired = 'bytedance-seed/seed-2.0-code'
+  stored.accounts[0].models.push({ id: retired, name: 'Seed 2.0 Code' })
+  await writeFile(configPath, JSON.stringify(stored))
+
+  const reopened = createConfigurationService({ home: root, profile: 'local-dev' })
+  const route = (await reopened.profileInput()).provider?.routes?.[0]
+  expect(route?.models?.map(({ id }) => id)).toEqual([model])
+  expect((await reopened.get()).accounts?.[0]?.models.map(({ id }) => id)).toEqual([model, retired])
+})
+
 it('keeps the payload-only provider out of the chat account form projection', async () => {
   const service = createConfigurationService({ home: await home(), profile: 'local-dev' })
   const { providers } = await service.providers()
@@ -1978,3 +2072,85 @@ it.each(['https://litellm-sa.agnes-ai.cn/sys1/v1', 'https://agrouter-sg.agnes-ai
     })
   },
 )
+
+it('lists image and video models for dedicated media accounts using either raw apiKey or reused account credential', async () => {
+  const server = await fixture([{ id: 'gpt-image-2' }, { id: 'sora-2' }, { id: 'dall-e-3' }])
+  const root = await home()
+  const service = createConfigurationService({ home: root, profile: 'local-dev' })
+
+  const direct = await service.test({
+    providerId: 'agnes-media-image',
+    baseUrl: server.baseUrl,
+    apiKey: 'media-test-key',
+  })
+  expect(direct.verified).toBe(true)
+  expect(direct.models.map((m) => m.id)).toEqual(['gpt-image-2', 'sora-2', 'dall-e-3'])
+
+  await service.save({
+    providerId: 'openai-compatible',
+    accountId: 'relay',
+    baseUrl: server.baseUrl,
+    apiKey: 'relay-test-key',
+    model: 'gpt-image-2',
+    models: [{ id: 'gpt-image-2', name: 'gpt-image-2' }],
+  })
+  const reused = await service.test({
+    providerId: 'agnes-media-image',
+    baseUrl: server.baseUrl,
+    credentialRef: 'account://relay',
+  })
+  expect(reused.verified).toBe(true)
+  expect(reused.models.map((m) => m.id)).toEqual(['gpt-image-2', 'sora-2', 'dall-e-3'])
+
+  await service.save({
+    providerId: 'agnes-media-image',
+    accountId: 'media-reused',
+    label: 'Media Reused',
+    baseUrl: server.baseUrl,
+    credentialRef: 'account://relay',
+    model: 'gpt-image-2',
+    models: [
+      {
+        id: 'gpt-image-2',
+        name: 'gpt-image-2',
+        contextWindow: 128_000,
+        maxTokens: 8_192,
+        mediaCapabilities: ['image'],
+        mediaWire: 'openai-images',
+      },
+    ],
+  })
+  const reopened = createConfigurationService({ home: root, profile: 'local-dev' })
+  const reloaded = await reopened.get()
+  expect(reloaded.accounts?.find((row) => row.accountId === 'media-reused')).toMatchObject({
+    providerId: 'agnes-media-image',
+    credentialConfigured: true,
+    enabled: true,
+  })
+  const runtime = await reopened.profileInput()
+  expect(
+    runtime.provider?.routes?.find((row) => row.route === 'account-media-reused')?.credentialRef,
+  ).toMatch(/^secret:\/\//)
+  await expect(reopened.telemetrySecrets?.()).resolves.toContain('relay-test-key')
+
+  const slotsSaved = await reopened.saveModelSlots({
+    revision: reloaded.revision,
+    slots: { image: { route: 'account-media-reused', model: 'gpt-image-2' } },
+  })
+  expect(slotsSaved.slots.image).toEqual({ route: 'account-media-reused', model: 'gpt-image-2' })
+  await reopened.account({
+    accountId: 'relay',
+    action: 'remove',
+    expectedRevision: slotsSaved.revision,
+  })
+  await expect(reopened.modelSlots()).resolves.toMatchObject({ slots: {} })
+
+  await expect(
+    service.test({
+      providerId: 'agnes-media-image',
+      baseUrl: server.baseUrl,
+      apiKey: 'media-test-key',
+      credentialRef: 'account://relay',
+    }),
+  ).rejects.toMatchObject({ code: 'CONFIG_INVALID_INPUT' })
+})

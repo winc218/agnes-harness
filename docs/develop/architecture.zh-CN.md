@@ -42,7 +42,7 @@ flowchart LR
 
 管理及受限插件服务则走同源 HTTP BFF。资源管理使用 `/admin/resources/api/...`，客户端插件 query/effect 使用 `/api/client-modules/service`、`/api/client-modules/effect`；本地 Web 进程再用 Node SDK 的本地连接调用 daemon。浏览器有直接会话连接，不等于浏览器插件获得了 Node 管理能力；`ClientContext` 的 service relay 仍受当前会话、行身份和 allow-list 约束。
 
-对应代码：[浏览器会话客户端](../../packages/web/src/app.ts)、[浏览器 SDK 出口与管理方法限制](../../packages/sdk/src/index.browser.ts)、[资源管理 BFF](../../packages/resource-control-cli/src/admin-bff.ts)、[插件服务 BFF](../../packages/cli/launch/package-admin.ts)、[Web 服务](../../packages/web-server/src/server.ts)。
+对应代码：[浏览器会话客户端](../../packages/web/src/app.ts)、[后端连接选择](../../packages/web/src/app/backend-connection.ts)、[浏览器 SDK 出口与管理方法限制](../../packages/sdk/src/index.browser.ts)、[资源管理 BFF](../../packages/resource-control-cli/src/admin-bff.ts)、[插件服务 BFF](../../packages/cli/launch/package-admin.ts)、[Web 服务](../../packages/web-server/src/server.ts)。
 
 ## 状态归属
 
@@ -63,7 +63,7 @@ Core 接受 Host 所有的平台适配器可选 `HostToolDispatchPort.preflight`
 
 ## 接缝与扩展
 
-人工决策只有一个持久化权威：`decision/state`。工具权限、未知结果核对、记忆审核、验证器挂起、预算报价和 operation 审核都将不可变的审核对象绑定到 decision handle，再记录答复与消费。approval seam 负责送达问题；客户端和 deferred invocation 读取 decision register。机器 guardian 的策略审计仍是独立事实。扩展通过 `ctx.decisions.review` 审核一次性候选；脱离当前执行的记忆和 operation 候选会被撤回。人工核对答复只确认未知结果，不重放副作用。调用还在等待时给出的答复会随未知结果一起被消费并告知模型，批次和轮次继续；只有仍未答复的问题才让轮次挂起，挂起之后才到的答复会以 `approval-resume` 续接该轮并把答复告知模型（不重放该调用），挂起批次中尚未开始的调用以 `TOOL_NOT_STARTED` 结算。只有 Core 或 Host 持有的端口能证明失败发生在任何效果之前时，才判为确定失败、不发起核对：记忆审批回调，或管理桥在本次调用尚无其他效果时收到 daemon 以 `INVALID_PARAMS` 拒绝。工具代码自己抛出的错误码不构成证明。不支持使用已移除审批事件格式的旧 ledger。
+人工决策只有一个持久化权威：`decision/state`。工具权限、未知结果核对、记忆审核、验证器挂起、预算报价和 operation 审核都将不可变的审核对象绑定到 decision handle，再记录答复与消费。approval seam 负责送达问题；客户端和 deferred invocation 读取 decision register。机器 guardian 的策略审计仍是独立事实。扩展通过 `ctx.decisions.review` 审核一次性候选；脱离当前执行的记忆和 operation 候选会被撤回。人工核对答复只确认未知结果，不重放副作用。调用还在等待时给出的答复会随未知结果一起被消费并告知模型，批次和轮次继续；只有仍未答复的问题才让轮次挂起，挂起之后才到的答复会以 `approval-resume` 续接该轮并把答复告知模型（不重放该调用），挂起批次中尚未开始的调用以 `TOOL_NOT_STARTED` 结算。只有 Core 或 Host 持有的端口能证明失败发生在任何效果之前时，才判为确定失败、不发起核对：记忆审批回调，或管理桥在本次调用尚无其他效果时收到 daemon 的拒绝：`INVALID_PARAMS`，或对 `mcp_manage` 而言 daemon 只会在首次写入前给出的错误码（如 `MCP_DEFINITION_CONFLICT`、`MCP_EXECUTABLE_NOT_FOUND`）；结果会写明错误码和下一步做法。工具代码自己抛出的错误码不构成证明。不支持使用已移除审批事件格式的旧 ledger。
 
 Seam 是必要执行位置的实现，例如审批、计费、沙箱；其中七个是通过 `ctx.providers.register` 注册、用 `providers.<kind>: { provider }` 选择的 provider 种类，见 [Seam](../extend/seams.zh-CN.md)；缺失会以 `E_SEAM_MISSING` 拒绝，不能静默跳过。Extension 是可选贡献，例如工具、观察 hook、客户端槽位。它们虽可通过 Cordis 装配，但权限面并不相同。
 

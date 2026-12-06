@@ -182,6 +182,14 @@ describe('compaction trigger', () => {
       { refinementEnabled: () => true, refinementTriggers: port },
       [capped, textTurn('SUMMARY')],
     )
+    provider.models = () => [
+      model('answer-model', 'primary', 100),
+      {
+        ...model('summary-model', 'compaction', 1000),
+        reasoning: true,
+        thinkingLevelMap: { low: 'low' },
+      },
+    ]
     await session.requestCompaction({ actor, admissionId: 'trigger-retry' })
     expect(await session.runCompaction()).toEqual({ phase: 'checkpoint' })
     // Two summary calls (the cut-off one and its retry), one committed replacement, one offer.
@@ -448,7 +456,7 @@ function shellFailure(stderr: string, opts: { stdout?: string; exitCode?: number
  */
 function shellJobFailure(stderr: string, opts: { stdout?: string; exitCode?: number } = {}): ToolResult {
   const exitCode = opts.exitCode ?? 1
-  const text = `${opts.stdout ?? ''}${stderr ? `\n[stderr]\n${stderr}` : ''}\nCommand failed; inspect job_output and current state, correct the command/arguments before retrying.\n[exit ${exitCode}]`
+  const text = `${opts.stdout ?? ''}${stderr ? `\n[stderr]\n${stderr}` : ''}\nCommand failed; inspect the output and current state, correct the command/arguments, then retry.\n[exit ${exitCode}]`
   return {
     structured: { jobId: 'job-1', status: 'failed' },
     content: [{ type: 'text', text }],
